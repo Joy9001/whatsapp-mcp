@@ -106,6 +106,11 @@ class Chat:
         return self.jid.endswith("@g.us")
 
     @property
+    def is_channel(self) -> bool:
+        """Determine if chat is a WhatsApp Channel (newsletter) based on JID pattern."""
+        return self.jid.endswith("@newsletter")
+
+    @property
     def unread(self) -> bool:
         """Whether the chat's last message is inbound and unread by us.
 
@@ -185,6 +190,7 @@ def chat_to_dict(chat: "Chat") -> dict[str, Any]:
         "jid": chat.jid,
         "name": chat.name,
         "is_group": chat.is_group,
+        "is_channel": chat.is_channel,
         "last_message_time": chat.last_message_time.isoformat() if chat.last_message_time else None,
         "last_message": chat.last_message,
         "last_sender": chat.last_sender,

@@ -25,6 +25,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
+	"rsc.io/qr"
 
 	"bytes"
 
@@ -2058,13 +2059,19 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	name := GetChatName(client, messageStore, resolvedChat, chatJID, nil, sender, logger)
 
 	// If contact resolution fails (common for LIDs), PushName is often the best available display name.
-	// Only apply for direct messages (not groups) and only when the stored name is the numeric JID user.
-	if !msg.Info.IsFromMe && msg.Info.Chat.Server != "g.us" && strings.TrimSpace(msg.Info.PushName) != "" {
+	// Only apply for direct messages (not groups or channels) and only when the stored name is the numeric JID user.
+	if !msg.Info.IsFromMe && msg.Info.Chat.Server != "g.us" && msg.Info.Chat.Server != types.NewsletterServer && strings.TrimSpace(msg.Info.PushName) != "" {
 		pushName := strings.TrimSpace(msg.Info.PushName)
 		if name == "" || name == msg.Info.Chat.User {
 			logger.Infof("Updating chat name from PushName for %s: %s -> %s", chatJID, name, pushName)
 			name = pushName
 		}
+	}
+
+	// Live updates for WhatsApp Channels (@newsletter) may omit Message content; trigger channel sync.
+	if msg.Info.Chat.Server == types.NewsletterServer && msg.Message == nil {
+		go syncSubscribedNewsletters(client, messageStore, logger)
+		return
 	}
 
 	// Recover the true send-time if this message first arrived undecryptable and is
@@ -2509,6 +2516,41 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, port int, 
 	mux := http.NewServeMux()
 	if len(connections) > 0 {
 		connections[0].register(mux, auth)
+		conn := connections[0]
+		mux.HandleFunc("/qr.png", func(w http.ResponseWriter, r *http.Request) {
+			snap := conn.snapshot()
+			if !snap.Paired && (snap.State == "logged_out" || snap.State == "disconnected" || snap.State == "error") {
+				conn.reconnect()
+				snap = conn.snapshot()
+			}
+			if snap.QRCode == nil || *snap.QRCode == "" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			code, err := qr.Encode(*snap.QRCode, qr.L)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			code.Scale = 8
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(code.PNG())
+		})
+		mux.HandleFunc("/qr", func(w http.ResponseWriter, r *http.Request) {
+			snap := conn.snapshot()
+			if !snap.Paired && (snap.State == "logged_out" || snap.State == "disconnected" || snap.State == "error") {
+				conn.reconnect()
+				snap = conn.snapshot()
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if snap.Connected || snap.Paired {
+				_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>WhatsApp Bridge Paired</title><style>body{font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111b21;color:#e9edef;text-align:center}.card{background:#202c33;padding:32px;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.4)}h1{color:#00a884;margin-top:0}</style></head><body><div class="card"><h1>✓ WhatsApp Linked &amp; Connected</h1><p>State: <b>%s</b></p><p>%s</p><p>Syncing group chats (@g.us) and channels (@newsletter)...</p></div></body></html>`, snap.State, snap.Message)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>Link WhatsApp</title><style>body{font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#111b21;color:#e9edef;text-align:center}.card{background:#202c33;padding:32px;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.4)}img{background:#fff;padding:16px;border-radius:12px;margin:16px 0;min-width:280px;min-height:280px}</style></head><body><div class="card"><h2>Link WhatsApp to Antigravity MCP</h2><p>Open WhatsApp on your phone → <b>Linked Devices</b> → <b>Link a Device</b></p><img src="/qr.png?t=%d" alt="Waiting for QR code..."><p>State: <b>%s</b> — %s</p><small>Auto-refreshes every 2s so rotated companion_reg_refresh codes update automatically.</small></div></body></html>`, time.Now().UnixNano(), snap.State, snap.Message)
+		})
 	}
 
 	// On-demand history sync endpoint (see history_ondemand.go)
@@ -3260,6 +3302,10 @@ func main() {
 
 		case *events.Connected:
 			logger.Infof("✓ Successfully connected to WhatsApp servers")
+			go syncSubscribedNewsletters(client, messageStore, logger)
+
+		case *events.NewsletterJoin, *events.NewsletterLiveUpdate:
+			go syncSubscribedNewsletters(client, messageStore, logger)
 
 		case *events.LoggedOut:
 			logger.Warnf("⚠️  Device logged out, please scan QR code to log in again")
@@ -3307,7 +3353,7 @@ func isPlaceholderChatName(name string, jid types.JID) bool {
 	if name == "" {
 		return true
 	}
-	return name == jid.User || name == fmt.Sprintf("Group %s", jid.User)
+	return name == jid.User || name == fmt.Sprintf("Group %s", jid.User) || name == fmt.Sprintf("Channel %s", jid.User)
 }
 
 // isSelfUser reports whether user is the user-part of our own account, in
@@ -3400,6 +3446,16 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		}
 
 		logger.Infof("Using group name: %s", name)
+	} else if jid.Server == types.NewsletterServer {
+		// This is a WhatsApp Channel (newsletter)
+		logger.Infof("Getting name for channel: %s", chatJID)
+		info, err := client.GetNewsletterInfo(context.Background(), jid)
+		if err == nil && info != nil && info.ThreadMeta.Name.Text != "" {
+			name = info.ThreadMeta.Name.Text
+		} else {
+			name = fmt.Sprintf("Channel %s", jid.User)
+		}
+		logger.Infof("Using channel name: %s", name)
 	} else {
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
@@ -3751,6 +3807,104 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	}
 
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
+}
+
+var newsletterSyncMu sync.Mutex
+
+// syncSubscribedNewsletters fetches all subscribed WhatsApp Channels (@newsletter)
+// and pulls their recent messages into the local SQLite database so MCP tools
+// (list_chats, list_messages) can read WhatsApp Channels alongside groups and DMs.
+func syncSubscribedNewsletters(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	if client == nil || !client.IsConnected() || messageStore == nil {
+		return
+	}
+	if !newsletterSyncMu.TryLock() {
+		return
+	}
+	defer newsletterSyncMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	newsletters, err := client.GetSubscribedNewsletters(ctx)
+	if err != nil {
+		logger.Warnf("Failed to fetch subscribed newsletters: %v", err)
+		return
+	}
+	if len(newsletters) == 0 {
+		return
+	}
+
+	logger.Infof("Syncing %d subscribed WhatsApp Channels (@newsletter)...", len(newsletters))
+	totalStored := 0
+	for _, nl := range newsletters {
+		if nl == nil || nl.ID.IsEmpty() {
+			continue
+		}
+		chatJID := nl.ID.String()
+		name := nl.ThreadMeta.Name.Text
+		if name == "" {
+			name = fmt.Sprintf("Channel %s", nl.ID.User)
+		}
+		_ = messageStore.StoreChatName(chatJID, name)
+
+		msgs, err := client.GetNewsletterMessages(ctx, nl.ID, &whatsmeow.GetNewsletterMessagesParams{Count: 50})
+		if err != nil {
+			logger.Warnf("Failed to fetch messages for channel %s (%s): %v", name, chatJID, err)
+			_ = messageStore.StoreChatName(chatJID, name)
+			continue
+		}
+
+		var newest time.Time
+		for _, m := range msgs {
+			if m == nil || m.Message == nil {
+				continue
+			}
+			msgID := string(m.MessageID)
+			if msgID == "" {
+				msgID = strconv.Itoa(int(m.MessageServerID))
+			}
+			ts := m.Timestamp
+			if ts.IsZero() {
+				ts = time.Now()
+			}
+			content := extractTextContent(m.Message)
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(m.Message, ts, msgID)
+			if content == "" && mediaType == "" {
+				continue
+			}
+			if ts.After(newest) {
+				newest = ts
+			}
+			if err := messageStore.StoreMessage(
+				msgID,
+				chatJID,
+				name,
+				content,
+				ts,
+				false,
+				mediaType,
+				filename,
+				url,
+				mediaKey,
+				fileSHA256,
+				fileEncSHA256,
+				fileLength,
+				"",
+			); err != nil {
+				logger.Warnf("Failed to store channel message %s in %s: %v", msgID, chatJID, err)
+			} else {
+				totalStored++
+			}
+		}
+
+		if !newest.IsZero() {
+			_ = messageStore.StoreChat(chatJID, name, newest)
+		} else {
+			_ = messageStore.StoreChatName(chatJID, name)
+		}
+	}
+	logger.Infof("WhatsApp Channel sync complete: synced %d messages across %d channels", totalStored, len(newsletters))
 }
 
 // analyzeOggOpus tries to extract duration and generate a simple waveform from an Ogg Opus file
